@@ -1,0 +1,488 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+    View,
+    Text,
+    StyleSheet,
+    ScrollView,
+    Dimensions,
+    Pressable,
+    Image,
+    GestureResponderEvent,
+} from 'react-native';
+import { MaterialIcons } from '@expo/vector-icons';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as ImagePicker from 'expo-image-picker';
+import Animated, {
+    useAnimatedStyle,
+    withTiming,
+    withSpring,
+    useSharedValue,
+    withSequence,
+} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useTheme } from '../../context/ThemeContext';
+import { TouchableScale } from '../TouchableScale';
+
+const { width, height } = Dimensions.get('window');
+
+interface ScannerViewProps {
+    onClose: () => void;
+    capturedPages: { id: string; uri: string }[];
+    setCapturedPages: React.Dispatch<React.SetStateAction<{ id: string; uri: string }[]>>;
+    onSelectPage: (page: { id: string; uri: string }) => void;
+    onDone: () => void;
+}
+
+export const ScannerView = ({
+    onClose,
+    capturedPages,
+    setCapturedPages,
+    onSelectPage,
+    onDone,
+}: ScannerViewProps) => {
+    const { theme } = useTheme();
+    const insets = useSafeAreaInsets();
+
+    const [permission, requestPermission] = useCameraPermissions();
+
+    // Perfectly typed Expo Camera Ref
+    const cameraRef = useRef<CameraView>(null);
+    const [isCameraReady, setIsCameraReady] = useState(false);
+
+    const [activeTab, setActiveTab] = useState('DOCUMENT');
+    const [flash, setFlash] = useState<'off' | 'on' | 'auto'>('auto');
+    const [zoom, setZoom] = useState(0); // Expo Camera zoom ranges from 0 to 1
+
+    const [timer, setTimer] = useState<number>(0);
+    const [showTimerMenu, setShowTimerMenu] = useState(false);
+    const [countdown, setCountdown] = useState<number | null>(null);
+    const [insertionIndex, setInsertionIndex] = useState(0);
+    const [autoDetect, setAutoDetect] = useState(true);
+    const [focusPoint, setFocusPoint] = useState<{ x: number; y: number } | null>(null);
+
+    const [autoCaptureReady, setAutoCaptureReady] = useState(false);
+    
+    type DetectionState = 'idle' | 'detecting' | 'locked' | 'cooldown';
+    const [detectionState, setDetectionState] = useState<DetectionState>('idle');
+
+    const captureLockRef = useRef(false);
+    const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    const mlBoxWidth = useSharedValue(width * 0.85);
+    const mlBoxHeight = useSharedValue(height * 0.52);
+    const mlBoxBorderColor = useSharedValue('#ffffff');
+    const mlBoxOpacity = useSharedValue(1);
+
+    useEffect(() => {
+        if (!permission?.granted) requestPermission();
+    }, [permission, requestPermission]);
+
+    // =========================================================================
+    // 🧠 SIMULATED ML BOUNDING BOX ENGINE
+    // =========================================================================
+    // =========================================================================
+// 🧠 ADOBE-STYLE ML BOUNDING BOX STATE MACHINE
+// =========================================================================
+useEffect(() => {
+    const targetW = activeTab === 'ID CARD' ? width * 0.75 : activeTab === 'PASSPORT' ? width * 0.8 : activeTab === 'BOOK' ? width * 0.9 : width * 0.85;
+    const targetH = activeTab === 'ID CARD' ? 160 : activeTab === 'PASSPORT' ? 240 : activeTab === 'BOOK' ? height * 0.45 : height * 0.52;
+
+    mlBoxWidth.value = withSpring(targetW, { damping: 14, stiffness: 120 });
+    mlBoxHeight.value = withSpring(targetH, { damping: 14, stiffness: 120 });
+
+    if (!autoDetect) {
+        setDetectionState('idle');
+        mlBoxOpacity.value = withTiming(0); // Hide completely in manual mode
+        return;
+    }
+
+    if (detectionState === 'idle') {
+        mlBoxOpacity.value = withTiming(0);
+        // Wait 2 seconds looking for a document before showing brackets
+        const t = setTimeout(() => setDetectionState('detecting'), 2000); 
+        return () => clearTimeout(t);
+    }
+
+    if (detectionState === 'detecting') {
+        mlBoxOpacity.value = withTiming(1, { duration: 300 }); // Fade in brackets
+        mlBoxBorderColor.value = withTiming('#ffffff');
+        // Simulate stabilizing on the document for 1.5 seconds
+        const t = setTimeout(() => setDetectionState('locked'), 1500); 
+        return () => clearTimeout(t);
+    }
+
+    if (detectionState === 'locked') {
+        mlBoxBorderColor.value = withTiming('#10B981'); // Emerald Green Lock!
+        // Capture is triggered by the separate useEffect below
+    }
+
+    if (detectionState === 'cooldown') {
+        mlBoxOpacity.value = withTiming(0, { duration: 200 }); // Hide brackets
+        // Wait 3 seconds before looking for a NEW document to prevent infinite loops
+        const t = setTimeout(() => setDetectionState('idle'), 3000); 
+        return () => clearTimeout(t);
+    }
+}, [activeTab, autoDetect, detectionState, theme.primary]);
+
+    const animatedBoxStyle = useAnimatedStyle(() => ({
+        width: mlBoxWidth.value,
+        height: mlBoxHeight.value,
+        borderColor: mlBoxBorderColor.value,
+        opacity: mlBoxOpacity.value,
+    }));
+
+    useEffect(() => {
+        return () => {
+            if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+        };
+    }, []);
+
+    // =========================================================================
+    // 📸 EXPO CAMERA CAPTURE LOGIC
+    // =========================================================================
+    const executeCapture = useCallback(async () => {
+    if (!cameraRef.current || !isCameraReady) return;
+
+    mlBoxOpacity.value = withSequence(
+        withTiming(0, { duration: 40 }),
+        withTiming(1, { duration: 160 }),
+    );
+
+    try {
+        const photo = await cameraRef.current.takePictureAsync({
+            quality: 0.85,
+            skipProcessing: true
+        });
+
+        if (photo && photo.uri) {
+            const newPage = { id: Date.now().toString(), uri: photo.uri };
+            setCapturedPages(prev => {
+                const updated = [...prev];
+                updated.splice(insertionIndex, 0, newPage);
+                setInsertionIndex(updated.length);
+                return updated;
+            });
+        }
+    } catch (err) {
+        console.warn('ScannerView: takePictureAsync failed', err);
+    } finally {
+        captureLockRef.current = false;
+        if (autoDetect) {
+            // ENTER COOLDOWN: Stops the infinite loop!
+            setDetectionState('cooldown');
+        }
+    }
+}, [isCameraReady, insertionIndex, autoDetect, setCapturedPages]);
+
+// Trigger Auto-Capture ONLY when locked
+useEffect(() => {
+    if (detectionState !== 'locked') return;
+    if (countdown !== null) return;
+    if (captureLockRef.current) return;
+    if (!isCameraReady) return;
+
+    captureLockRef.current = true;
+    const t = setTimeout(() => {
+        executeCapture();
+    }, 400); // Snap 400ms after turning green
+
+    return () => clearTimeout(t);
+}, [detectionState, countdown, isCameraReady, executeCapture]);
+
+    const handleShutterPress = async () => {
+        if (countdown !== null) {
+            if (countdownIntervalRef.current) {
+                clearInterval(countdownIntervalRef.current);
+                countdownIntervalRef.current = null;
+            }
+            setCountdown(null);
+            return;
+        }
+
+        if (timer > 0) {
+            setCountdown(timer);
+            let timeLeft = timer;
+
+            countdownIntervalRef.current = setInterval(async () => {
+                timeLeft -= 1;
+                setCountdown(timeLeft);
+
+                if (timeLeft <= 0) {
+                    if (countdownIntervalRef.current) {
+                        clearInterval(countdownIntervalRef.current);
+                        countdownIntervalRef.current = null;
+                    }
+                    setCountdown(null);
+                    await executeCapture();
+                }
+            }, 1000);
+        } else {
+            await executeCapture();
+        }
+    };
+
+    const pickFromGallery = async () => {
+        const result = await ImagePicker.launchImageLibraryAsync({
+            mediaTypes: ['images'],
+            allowsMultipleSelection: true,
+            quality: 0.8,
+        });
+
+        if (!result.canceled) {
+            const newPages = result.assets.map(asset => ({
+                id: Date.now().toString() + Math.random(),
+                uri: asset.uri,
+            }));
+            setCapturedPages(prev => {
+                const updated = [...prev];
+                updated.splice(insertionIndex, 0, ...newPages);
+                setInsertionIndex(updated.length);
+                return updated;
+            });
+        }
+    };
+
+    const handleViewportTap = (event: GestureResponderEvent) => {
+        const { locationX, locationY } = event.nativeEvent;
+        setFocusPoint({ x: locationX, y: locationY });
+        // Expo handles focus automatically, we just render the visual reticle
+        setTimeout(() => setFocusPoint(null), 1200);
+    };
+
+    if (!permission?.granted) {
+        return (
+            <View style={[styles.container, styles.center]}>
+                <Text style={{ color: '#fff', marginBottom: 12 }}>
+                    Camera permission is required
+                </Text>
+                <TouchableScale
+                    style={[styles.squareAction, { backgroundColor: theme.primary }]}
+                    onPress={requestPermission}
+                >
+                    <MaterialIcons name="camera-alt" size={24} color="#fff" />
+                </TouchableScale>
+            </View>
+        );
+    }
+
+    const frameColor = autoDetect ? (detectionState === 'locked' ? '#10B981' : theme.primary) : '#ffffff';
+
+    return (
+        <View style={styles.container}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={handleViewportTap}>
+                <CameraView
+                    ref={cameraRef}
+                    style={StyleSheet.absoluteFill}
+                    facing="back"
+                    enableTorch={flash === 'on'}
+                    zoom={zoom}
+                    onCameraReady={() => setIsCameraReady(true)}
+                />
+            </Pressable>
+
+            {focusPoint && (
+                <View
+                    style={[
+                        styles.focusReticle,
+                        { left: focusPoint.x - 30, top: focusPoint.y - 30, borderColor: theme.primary },
+                    ]}
+                />
+            )}
+
+            <View style={[styles.topUtilityBar, { paddingTop: insets.top + 14 }]}>
+                <TouchableScale style={styles.utilityBtn} onPress={onClose}>
+                    <MaterialIcons name="close" size={24} color="#ffffff" />
+                </TouchableScale>
+
+                <View style={styles.utilityCenter}>
+                    <TouchableScale
+                        style={styles.utilityBtn}
+                        onPress={() => setFlash(f => (f === 'auto' ? 'on' : f === 'on' ? 'off' : 'auto'))}
+                    >
+                        <MaterialIcons
+                            name={flash === 'auto' ? 'flash-auto' : flash === 'on' ? 'highlight' : 'flash-off'}
+                            size={22}
+                            color={flash === 'on' ? theme.primary : '#ffffff'}
+                        />
+                    </TouchableScale>
+
+                    <TouchableScale
+                        style={[styles.utilityBtn, autoDetect && { backgroundColor: theme.primary }]}
+                        onPress={() => setAutoDetect(v => !v)}
+                    >
+                        <MaterialIcons name="document-scanner" size={20} color="#ffffff" />
+                        <Text style={styles.utilityText}>{autoDetect ? 'AUTO' : 'MANUAL'}</Text>
+                    </TouchableScale>
+
+                    <View style={{ position: 'relative' }}>
+                        <TouchableScale
+                            onPress={() => setShowTimerMenu(!showTimerMenu)}
+                            style={[styles.utilityBtn, timer > 0 && { backgroundColor: theme.primary }]}
+                        >
+                            <MaterialIcons name={timer > 0 ? 'timer' : 'timer-off'} size={22} color="#ffffff" />
+                            {timer > 0 && <Text style={styles.timerBadge}>{timer}s</Text>}
+                        </TouchableScale>
+
+                        {showTimerMenu && (
+                            <View style={[styles.timerMenu, { backgroundColor: theme.surface }]}>
+                                {[0, 3, 5, 10].map(t => (
+                                    <Pressable
+                                        key={t}
+                                        style={styles.menuItem}
+                                        onPress={() => { setTimer(t); setShowTimerMenu(false); }}
+                                    >
+                                        <Text style={{ color: theme.text, fontWeight: '600' }}>
+                                            {t === 0 ? 'No Timer' : `${t}s Delay`}
+                                        </Text>
+                                    </Pressable>
+                                ))}
+                            </View>
+                        )}
+                    </View>
+                </View>
+
+                <View style={{ width: 44 }} />
+            </View>
+
+            <View style={styles.viewfinderContainer} pointerEvents="none">
+                <Animated.View style={[styles.viewfinderBox, animatedBoxStyle, { borderColor: frameColor }]}>
+                    <Animated.View style={[styles.corner, styles.tl, { borderColor: frameColor }]} />
+                    <Animated.View style={[styles.corner, styles.tr, { borderColor: frameColor }]} />
+                    <Animated.View style={[styles.corner, styles.bl, { borderColor: frameColor }]} />
+                    <Animated.View style={[styles.corner, styles.br, { borderColor: frameColor }]} />
+                    {activeTab === 'BOOK' && (
+                        <View style={[styles.bookSpine, { backgroundColor: theme.primary }]} />
+                    )}
+                </Animated.View>
+
+                {autoDetect && (
+                    <View style={styles.detectHint}>
+                        <Text style={styles.detectHintText}>
+                            {autoCaptureReady ? 'Ready to capture' : 'Searching for document...'}
+                        </Text>
+                    </View>
+                )}
+            </View>
+
+            <View style={[styles.bottomDeck, { backgroundColor: theme.surface, paddingBottom: insets.bottom || 20 }]}>
+                <View style={styles.carouselContainer}>
+                    <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={styles.carouselContent}
+                    >
+                        <Pressable style={styles.insertionTapTrack} onPress={() => setInsertionIndex(0)}>
+                            <View style={[styles.insertionLine, { backgroundColor: insertionIndex === 0 ? theme.primary : 'transparent' }]} />
+                        </Pressable>
+
+                        {capturedPages.map((page, index) => (
+                            <React.Fragment key={page.id}>
+                                <TouchableScale style={styles.thumbFrame} onPress={() => onSelectPage(page)}>
+                                    <Image source={{ uri: page.uri }} style={styles.thumbImage} />
+                                    <View style={[styles.counterTag, { backgroundColor: theme.primary }]}>
+                                        <Text style={styles.counterText}>{index + 1}</Text>
+                                    </View>
+                                </TouchableScale>
+
+                                <Pressable style={styles.insertionTapTrack} onPress={() => setInsertionIndex(index + 1)}>
+                                    <View style={[styles.insertionLine, { backgroundColor: insertionIndex === index + 1 ? theme.primary : 'transparent' }]} />
+                                </Pressable>
+                            </React.Fragment>
+                        ))}
+
+                        <TouchableScale style={[styles.addBtn, { borderColor: theme.border }]} onPress={pickFromGallery}>
+                            <MaterialIcons name="add-photo-alternate" size={22} color={theme.textVariant} />
+                        </TouchableScale>
+                    </ScrollView>
+                </View>
+
+                <View style={styles.tabSelector}>
+                    {['DOCUMENT', 'ID CARD', 'PASSPORT', 'BOOK'].map(tab => (
+                        <Pressable key={tab} onPress={() => setActiveTab(tab)} style={styles.tabBtn}>
+                            <Text
+                                style={[
+                                    styles.tabText,
+                                    { color: activeTab === tab ? theme.primary : theme.textVariant },
+                                    activeTab === tab && { borderBottomColor: theme.primary, borderBottomWidth: 2 },
+                                ]}
+                            >
+                                {tab}
+                            </Text>
+                        </Pressable>
+                    ))}
+                </View>
+
+                <View style={styles.shutterRow}>
+                    <TouchableScale style={[styles.squareAction, { backgroundColor: theme.surfaceVariant }]} onPress={pickFromGallery}>
+                        <MaterialIcons name="photo-library" size={24} color={theme.textVariant} />
+                    </TouchableScale>
+
+                    <TouchableScale style={[styles.shutterOuter, countdown !== null && { borderColor: theme.error }]} onPress={handleShutterPress}>
+                        <View style={[styles.shutterInner, { backgroundColor: countdown !== null ? theme.error : theme.primary }, styles.center]}>
+                            {countdown !== null ? (
+                                <Text style={styles.shutterCountdownText}>{countdown}</Text>
+                            ) : null}
+                        </View>
+                    </TouchableScale>
+
+                    <TouchableScale
+                        style={[styles.squareAction, { backgroundColor: theme.primary }, capturedPages.length === 0 && styles.disabledBtn]}
+                        onPress={onDone}
+                        disabled={capturedPages.length === 0}
+                    >
+                        <MaterialIcons name="arrow-forward" size={26} color="#ffffff" />
+                    </TouchableScale>
+                </View>
+            </View>
+        </View>
+    );
+};
+
+const styles = StyleSheet.create({
+    container: { flex: 1, backgroundColor: '#000' },
+    center: { justifyContent: 'center', alignItems: 'center' },
+    disabledBtn: { opacity: 0.4 },
+
+    topUtilityBar: { position: 'absolute', top: 0, width: '100%', flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 16, zIndex: 10 },
+    utilityBtn: { minWidth: 44, height: 44, paddingHorizontal: 10, borderRadius: 22, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: 'rgba(0,0,0,0.42)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.18)' },
+    utilityCenter: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 },
+    utilityText: { color: '#fff', fontSize: 9, fontWeight: '800', marginTop: 1 },
+
+    timerBadge: { position: 'absolute', bottom: -4, right: -4, backgroundColor: '#2563EB', width: 18, height: 18, borderRadius: 9, textAlign: 'center', textAlignVertical: 'center', fontSize: 9, fontWeight: '800', color: '#fff', overflow: 'hidden' },
+    timerMenu: { position: 'absolute', top: 52, right: 0, borderRadius: 14, padding: 6, width: 132, elevation: 12, zIndex: 99 },
+    menuItem: { paddingVertical: 12, paddingHorizontal: 14 },
+
+    focusReticle: { position: 'absolute', width: 60, height: 60, borderRadius: 30, borderWidth: 2, zIndex: 8 },
+
+    viewfinderContainer: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingBottom: 148 },
+    viewfinderBox: { borderStyle: 'solid', borderWidth: 2, backgroundColor: 'rgba(255,255,255,0.02)' },
+    corner: { position: 'absolute', width: 32, height: 32 },
+    tl: { top: -2, left: -2, borderTopWidth: 5, borderLeftWidth: 5, borderTopLeftRadius: 8 },
+    tr: { top: -2, right: -2, borderTopWidth: 5, borderRightWidth: 5, borderTopRightRadius: 8 },
+    bl: { bottom: -2, left: -2, borderBottomWidth: 5, borderLeftWidth: 5, borderBottomLeftRadius: 8 },
+    br: { bottom: -2, right: -2, borderBottomWidth: 5, borderRightWidth: 5, borderBottomRightRadius: 8 },
+    bookSpine: { position: 'absolute', left: '50%', top: 0, bottom: 0, width: 2, transform: [{ translateX: -1 }], opacity: 0.5 },
+    detectHint: { position: 'absolute', bottom: 180, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 999, backgroundColor: 'rgba(0,0,0,0.45)' },
+    detectHintText: { color: '#fff', fontSize: 12, fontWeight: '700' },
+
+    bottomDeck: { position: 'absolute', bottom: 0, width: '100%', borderTopLeftRadius: 32, borderTopRightRadius: 32, paddingTop: 18, zIndex: 10 },
+    carouselContainer: { height: 78, justifyContent: 'center' },
+    carouselContent: { paddingHorizontal: 16, alignItems: 'center' },
+    insertionTapTrack: { width: 20, height: 74, justifyContent: 'center', alignItems: 'center' },
+    insertionLine: { width: 4, height: 56, borderRadius: 2 },
+    thumbFrame: { width: 56, height: 74, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(0,0,0,0.1)' },
+    thumbImage: { width: '100%', height: '100%', borderRadius: 7 },
+    counterTag: { position: 'absolute', top: -8, right: -8, width: 20, height: 20, borderRadius: 10, justifyContent: 'center', alignItems: 'center', borderWidth: 2, borderColor: '#fff' },
+    counterText: { color: '#fff', fontSize: 10, fontWeight: '800' },
+    addBtn: { width: 56, height: 74, borderRadius: 8, borderWidth: 2, borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(0,0,0,0.02)' },
+
+    tabSelector: { flexDirection: 'row', justifyContent: 'center', gap: 16, paddingVertical: 12 },
+    tabBtn: { paddingVertical: 4, paddingHorizontal: 6 },
+    tabText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.4 },
+
+    shutterRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 34, paddingBottom: 14 },
+    squareAction: { width: 50, height: 50, borderRadius: 16, justifyContent: 'center', alignItems: 'center' },
+    shutterOuter: { width: 74, height: 74, borderRadius: 37, borderWidth: 4, borderColor: '#e2e8f0', padding: 4, justifyContent: 'center', alignItems: 'center' },
+    shutterInner: { width: '100%', height: '100%', borderRadius: 31 },
+    shutterCountdownText: { color: '#ffffff', fontSize: 22, fontWeight: '900' },
+});

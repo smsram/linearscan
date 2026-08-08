@@ -1,0 +1,28 @@
+export const Colors = {
+  light: {
+    primary: '#2563EB', 
+    primaryContainer: '#DBEAFE', 
+    onPrimaryContainer: '#1E3A8A', 
+    background: '#F8FAFC', 
+    surface: '#FFFFFF',
+    surfaceVariant: '#F1F5F9', 
+    text: '#0F172A', 
+    textVariant: '#64748B', 
+    border: '#E2E8F0', 
+    error: '#EF4444',
+    success: '#10B981',
+  },
+  dark: {
+    primary: '#60A5FA', 
+    primaryContainer: '#1E3A8A', 
+    onPrimaryContainer: '#DBEAFE', 
+    background: '#020617', 
+    surface: '#0F172A', 
+    surfaceVariant: '#1E293B', 
+    text: '#F8FAFC', 
+    textVariant: '#94A3B8', 
+    border: '#334155', 
+    error: '#F87171',
+    success: '#34D399',
+  },
+};
